@@ -1,4 +1,5 @@
 use std::fs;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
@@ -37,6 +38,47 @@ fn toml_errors_do_not_expose_credentials() {
             assert!(!String::from_utf8_lossy(&output.stdout).contains("sensitive-token"));
         }
     }
+}
+
+#[test]
+fn self_update_runs_the_installer_only_for_installer_copies() {
+    let temp = TempDir::new().unwrap();
+    let binary = temp.path().join("bin/multi-repo");
+    let receipt = temp.path().join("multi-repo/multi-repo-receipt.json");
+    let curl = temp.path().join("curl");
+    fs::create_dir(temp.path().join("bin")).unwrap();
+    fs::create_dir(temp.path().join("multi-repo")).unwrap();
+    fs::copy(env!("CARGO_BIN_EXE_multi-repo"), &binary).unwrap();
+    let update = |curl_script: &str| {
+        fs::write(&curl, format!("#!/bin/sh\n{curl_script}\n")).unwrap();
+        fs::set_permissions(&curl, fs::Permissions::from_mode(0o755)).unwrap();
+        Command::new(&binary)
+            .args(["self", "update"])
+            .current_dir(temp.path())
+            .env("XDG_CONFIG_HOME", temp.path())
+            .env("PATH", format!("{}:/usr/bin:/bin", text(temp.path())))
+            .output()
+            .unwrap()
+    };
+    let installer = "echo 'echo \"installing to $MULTI_REPO_INSTALL_DIR\"'";
+
+    let output = update(installer);
+    assert_eq!(output.status.code(), Some(2));
+    assert!(output.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("not installed by the installer"));
+
+    let contents = serde_json::json!({ "install_prefix": temp.path() }).to_string();
+    fs::write(receipt, contents).unwrap();
+    let output = update(installer);
+    assert!(output.status.success());
+    assert_eq!(
+        String::from_utf8(output.stdout).unwrap(),
+        format!("installing to {}\n", text(temp.path()))
+    );
+
+    let output = update("echo 'echo partial'; exit 22");
+    assert_eq!(output.status.code(), Some(2));
+    assert!(output.stdout.is_empty());
 }
 
 #[test]
