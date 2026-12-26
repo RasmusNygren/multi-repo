@@ -27,6 +27,9 @@ Prebuilt archives and SHA-256 checksums for x86-64 and ARM64 are also available
 on the [releases page](https://github.com/RasmusNygren/multi-repo/releases).
 These installations do not require Rust.
 
+Copies installed with the command above can later be updated to the latest
+release with `multi-repo self update`.
+
 To build from source, install Rust 1.95 or newer, then install the latest
 release from [crates.io](https://crates.io/crates/multi-repo):
 
@@ -306,6 +309,7 @@ built-in option reference.
 | `prune` | Remove inactive repositories that pass the safety checks above. |
 | `grep <PATTERN> [-- <PATH>...]` | Search active, successfully synchronized working trees. |
 | `log` | Show commits from the fetched default branches of synchronized repositories. |
+| `self update` | Install the latest release; only for copies installed with the installer script. |
 
 For `list`, `grep`, and `log`, `--repo`, `--source`, and `--tag` filters
 combine with AND; repeated values within one category combine with OR.

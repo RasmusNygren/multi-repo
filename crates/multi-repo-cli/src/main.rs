@@ -43,6 +43,15 @@ enum Command {
     Grep(GrepArgs),
     /// Show commits from every selected default branch, newest first
     Log(LogArgs),
+    /// Manage the multi-repo installation
+    #[command(name = "self", subcommand)]
+    Self_(SelfCommand),
+}
+
+#[derive(Debug, Subcommand)]
+enum SelfCommand {
+    /// Install the latest release over an installation made by the installer script
+    Update,
 }
 
 #[derive(Debug, Args)]
@@ -203,6 +212,9 @@ async fn main() -> ExitCode {
 
 async fn run() -> multi_repo_core::Result<u8> {
     let cli = Cli::parse();
+    if let Command::Self_(SelfCommand::Update) = cli.command {
+        return self_update();
+    }
     let config = Config::load(cli.config.as_deref())?;
     match cli.command {
         Command::Sync(args) => run_sync(&config, &args).await,
@@ -210,7 +222,44 @@ async fn run() -> multi_repo_core::Result<u8> {
         Command::Prune(args) => run_prune(&config, &args),
         Command::Grep(args) => run_grep(&State::initialize(&config.state_dir())?, &args),
         Command::Log(args) => run_log(&State::initialize(&config.state_dir())?, &args),
+        Command::Self_(_) => unreachable!("handled before loading the configuration"),
     }
+}
+
+fn self_update() -> multi_repo_core::Result<u8> {
+    let prefix = installer_prefix().ok_or_else(|| {
+        Error::Task("this copy was not installed by the installer script; update it the way it was installed".into())
+    })?;
+    // Download the whole script before running it so a failed download runs nothing.
+    let script = concat!(
+        "script=$(curl --proto '=https' --tlsv1.2 -LsSf ",
+        env!("CARGO_PKG_REPOSITORY"),
+        "/releases/latest/download/multi-repo-installer.sh) && printf '%s\\n' \"$script\" | sh"
+    );
+    let status = std::process::Command::new("sh")
+        .args(["-c", script])
+        .env("MULTI_REPO_INSTALL_DIR", prefix)
+        .env("MULTI_REPO_NO_MODIFY_PATH", "1")
+        .status();
+    match status {
+        Ok(status) if status.success() => Ok(0),
+        Ok(status) => Err(Error::Task(format!("installer failed: {status}"))),
+        Err(error) => Err(Error::Task(format!("failed to run installer: {error}"))),
+    }
+}
+
+/// Returns the prefix in the installer's receipt if it refers to the running binary.
+fn installer_prefix() -> Option<PathBuf> {
+    let config = std::env::var_os("XDG_CONFIG_HOME")
+        .filter(|path| !path.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| Some(std::env::home_dir()?.join(".config")))?;
+    let receipt = std::fs::read(config.join("multi-repo/multi-repo-receipt.json")).ok()?;
+    let receipt: Value = serde_json::from_slice(&receipt).ok()?;
+    let prefix = PathBuf::from(receipt["install_prefix"].as_str()?);
+    let installed = prefix.join("bin/multi-repo").canonicalize().ok()?;
+    let running = std::env::current_exe().ok()?.canonicalize().ok()?;
+    (installed == running).then_some(prefix)
 }
 
 async fn run_sync(config: &Config, args: &SyncArgs) -> multi_repo_core::Result<u8> {
