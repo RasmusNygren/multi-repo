@@ -64,7 +64,7 @@ fn self_update_runs_the_installer_only_for_installer_copies() {
 
     let output = update(installer);
     assert_eq!(output.status.code(), Some(2));
-    assert!(output.stdout.is_empty());
+    assert_eq!(output.stdout, b"");
     assert!(String::from_utf8_lossy(&output.stderr).contains("not installed by the installer"));
 
     let contents = serde_json::json!({ "install_prefix": temp.path() }).to_string();
@@ -78,7 +78,7 @@ fn self_update_runs_the_installer_only_for_installer_copies() {
 
     let output = update("echo 'echo partial'; exit 22");
     assert_eq!(output.status.code(), Some(2));
-    assert!(output.stdout.is_empty());
+    assert_eq!(output.stdout, b"");
 }
 
 #[test]
