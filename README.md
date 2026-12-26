@@ -162,7 +162,9 @@ Source names must be unique, must be a single safe path component, and cannot
 be `workspace`, which is reserved for directly declared repositories.
 
 Set `fetch_all_branches = true` on a source to fetch all branches as
-`origin/<branch>` and prune deleted remote-tracking branches. If multiple
+`origin/<branch>` and prune deleted remote-tracking branches. The next sync also
+updates existing single-branch clones, so `git switch <branch>` creates a local
+branch that tracks `origin/<branch>`. If multiple
 active sources discover the same repository, enabling it on any source is
 enough. Direct `[[repo]]` entries fetch only their default branch. This setting
 does not change which working-tree branches sync may update.
