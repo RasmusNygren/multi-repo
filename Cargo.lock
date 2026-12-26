@@ -739,6 +739,7 @@ dependencies = [
  "base64",
  "clap",
  "multi-repo-core",
+ "serde",
  "serde_json",
  "tempfile",
  "tokio",

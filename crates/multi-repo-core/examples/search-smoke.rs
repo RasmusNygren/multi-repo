@@ -54,8 +54,8 @@ fn main() -> multi_repo_core::Result<()> {
 
     let started = Instant::now();
     let first_output = Mutex::new(None::<Duration>);
-    let output = |event| {
-        if matches!(event, SearchEvent::Match(_)) {
+    let output = |events: Vec<_>| {
+        if matches!(events[0], SearchEvent::Match(_)) {
             let mut first = first_output.lock().expect("first-output lock");
             first.get_or_insert_with(|| started.elapsed());
         }

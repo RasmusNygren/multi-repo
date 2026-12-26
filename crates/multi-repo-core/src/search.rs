@@ -83,10 +83,10 @@ pub struct MatchEvent {
     pub context: bool,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize)]
 pub struct Submatch {
-    pub start: usize,
     pub end: usize,
+    pub start: usize,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -125,6 +125,8 @@ pub fn select_repos(repos: Vec<RepoRecord>, filter: &RepoFilter) -> Result<Vec<R
 
 /// Searches all selected working trees and emits results from worker threads.
 ///
+/// Results are emitted in batches from a single file. Errors are emitted alone.
+///
 /// # Errors
 ///
 /// Returns an error if the search pattern or a path glob is invalid. File
@@ -133,7 +135,7 @@ pub fn select_repos(repos: Vec<RepoRecord>, filter: &RepoFilter) -> Result<Vec<R
 pub fn search(
     repos: &[RepoRecord],
     options: &SearchOptions,
-    emit: &(dyn Fn(SearchEvent) + Sync),
+    emit: &(dyn Fn(Vec<SearchEvent>) + Sync),
 ) -> Result<SearchStats> {
     if repos.is_empty() {
         return Ok(SearchStats::default());
@@ -172,10 +174,10 @@ pub fn search(
                 Ok(entry) => entry,
                 Err(error) => {
                     errors.fetch_add(1, Ordering::Relaxed);
-                    emit(SearchEvent::Error {
+                    emit(vec![SearchEvent::Error {
                         path: None,
                         message: error.to_string(),
-                    });
+                    }]);
                     return WalkState::Continue;
                 }
             };
@@ -206,14 +208,15 @@ pub fn search(
                 reported_repos,
                 matches: match_count,
                 emit,
+                pending: Vec::new(),
                 count: 0,
             };
             if let Err(error) = searcher.search_path(matcher, entry.path(), sink) {
                 errors.fetch_add(1, Ordering::Relaxed);
-                emit(SearchEvent::Error {
+                emit(vec![SearchEvent::Error {
                     path: Some(entry.path().to_path_buf()),
                     message: error.to_string(),
-                });
+                }]);
             }
             WalkState::Continue
         })
@@ -245,7 +248,11 @@ fn build_matcher(options: &SearchOptions) -> Result<RegexMatcher> {
             builder.case_smart(true);
         }
     }
-    builder.word(options.word);
+    // Let ripgrep prefilter on literals and search whole buffers at a time.
+    builder
+        .word(options.word)
+        .multi_line(true)
+        .line_terminator(Some(b'\n'));
     let result = match options.pattern_kind {
         PatternKind::Regex => builder.build(&options.pattern),
         PatternKind::Fixed => builder.build_literals(&[&options.pattern]),
@@ -301,8 +308,19 @@ struct EventSink<'a> {
     mode: SearchOutputMode,
     reported_repos: &'a Mutex<HashSet<String>>,
     matches: &'a AtomicU64,
-    emit: &'a (dyn Fn(SearchEvent) + Sync),
+    emit: &'a (dyn Fn(Vec<SearchEvent>) + Sync),
+    pending: Vec<SearchEvent>,
     count: u64,
+}
+
+impl EventSink<'_> {
+    fn push(&mut self, event: SearchEvent) {
+        self.pending.push(event);
+        // Bound memory use for files with many matches.
+        if self.pending.len() >= 1024 {
+            (self.emit)(std::mem::take(&mut self.pending));
+        }
+    }
 }
 
 impl Drop for EventSink<'_> {
@@ -310,6 +328,9 @@ impl Drop for EventSink<'_> {
         // Keep partial counts when a search stops early or fails to read a file.
         if self.count > 0 {
             self.matches.fetch_add(self.count, Ordering::Relaxed);
+        }
+        if !self.pending.is_empty() {
+            (self.emit)(std::mem::take(&mut self.pending));
         }
     }
 }
@@ -337,7 +358,7 @@ impl Sink for EventSink<'_> {
                     })
                     .map_err(std::io::Error::other)?;
                 let column = submatches.first().map(|found| found.start + 1);
-                (self.emit)(SearchEvent::Match(MatchEvent {
+                self.push(SearchEvent::Match(MatchEvent {
                     repo: self.repo.to_owned(),
                     path: self.path.to_path_buf(),
                     line: matched.line_number().unwrap_or(0),
@@ -349,7 +370,7 @@ impl Sink for EventSink<'_> {
                 Ok(true)
             }
             SearchOutputMode::FilesWithMatches => {
-                (self.emit)(SearchEvent::File {
+                self.push(SearchEvent::File {
                     repo: self.repo.to_owned(),
                     path: self.path.to_path_buf(),
                 });
@@ -362,7 +383,7 @@ impl Sink for EventSink<'_> {
                     .map_err(|_| std::io::Error::other("repository result lock poisoned"))?
                     .insert(self.repo.to_owned());
                 if first_match {
-                    (self.emit)(SearchEvent::Repo {
+                    self.push(SearchEvent::Repo {
                         repo: self.repo.to_owned(),
                     });
                 }
@@ -378,7 +399,7 @@ impl Sink for EventSink<'_> {
         context: &SinkContext<'_>,
     ) -> std::result::Result<bool, Self::Error> {
         if self.mode == SearchOutputMode::Matches {
-            (self.emit)(SearchEvent::Match(MatchEvent {
+            self.push(SearchEvent::Match(MatchEvent {
                 repo: self.repo.to_owned(),
                 path: self.path.to_path_buf(),
                 line: context.line_number().unwrap_or(0),
@@ -397,7 +418,7 @@ impl Sink for EventSink<'_> {
         _finish: &grep_searcher::SinkFinish,
     ) -> std::result::Result<(), Self::Error> {
         if self.mode == SearchOutputMode::Count && self.count > 0 {
-            (self.emit)(SearchEvent::Count {
+            self.push(SearchEvent::Count {
                 repo: self.repo.to_owned(),
                 path: self.path.to_path_buf(),
                 count: self.count,
@@ -460,6 +481,7 @@ mod tests {
                     reported_repos: &reported_repos,
                     matches: &total,
                     emit: &drop,
+                    pending: Vec::new(),
                     count: 0,
                 };
                 let mut searcher = build_searcher(0, 0);
@@ -511,7 +533,7 @@ mod tests {
             last_error: None,
         };
         let events = Mutex::new(Vec::new());
-        let emit = |event| events.lock().unwrap().push(event);
+        let emit = |batch: Vec<_>| events.lock().unwrap().extend(batch);
         let stats = search(
             &[repo],
             &SearchOptions {

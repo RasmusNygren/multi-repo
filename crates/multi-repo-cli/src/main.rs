@@ -15,6 +15,7 @@ use multi_repo_core::sync::{
     RepositoryChange, RepositoryChangeKind, SyncOptions, SyncProgress, synchronize_with_progress,
 };
 use multi_repo_core::{Config, Error, State, SyncAction};
+use serde::Serialize;
 use serde_json::{Value, json};
 
 #[derive(Debug, Parser)]
@@ -428,7 +429,7 @@ fn run_grep(state: &State, args: &GrepArgs) -> multi_repo_core::Result<u8> {
             ColorChoice::Never => false,
         };
     let output = Output::new(args.json, use_color, args.sort_path);
-    let emit = |event| output.handle(event);
+    let emit = |events| output.handle(events);
     let search_stats = search(&repos, &options, &emit)?;
     output.finish()?;
     if search_stats.errors > 0 {
@@ -575,28 +576,34 @@ impl Output {
         }
     }
 
-    fn handle(&self, event: SearchEvent) {
-        if !self.json && matches!(event, SearchEvent::Error { .. }) {
-            if let SearchEvent::Error { path, message } = event {
-                if let Some(path) = path {
-                    eprintln!("{}: {message}", path.display());
-                } else {
-                    eprintln!("{message}");
-                }
+    fn handle(&self, events: Vec<SearchEvent>) {
+        if !self.json
+            && let [SearchEvent::Error { path, message }] = events.as_slice()
+        {
+            if let Some(path) = path {
+                eprintln!("{}: {message}", path.display());
+            } else {
+                eprintln!("{message}");
             }
             return;
         }
         if self.sort {
             match self.buffered.lock() {
-                Ok(mut buffered) => buffered.push(event),
+                Ok(mut buffered) => buffered.extend(events),
                 Err(_) => self.record_error(io::Error::other("output buffer lock poisoned")),
             }
         } else {
-            let result = self
-                .stdout
-                .lock()
-                .map_err(|_| io::Error::other("stdout lock poisoned"))
-                .and_then(|mut stdout| write_event(&mut *stdout, &event, self.json, self.color));
+            // Format before locking so that workers only wait on the write itself.
+            let mut bytes = Vec::new();
+            let result = events
+                .iter()
+                .try_for_each(|event| write_event(&mut bytes, event, self.json, self.color))
+                .and_then(|()| {
+                    self.stdout
+                        .lock()
+                        .map_err(|_| io::Error::other("stdout lock poisoned"))?
+                        .write_all(&bytes)
+                });
             if let Err(error) = result {
                 self.record_error(error);
             }
@@ -678,7 +685,7 @@ fn write_event(
     color: bool,
 ) -> io::Result<()> {
     if json_output {
-        serde_json::to_writer(&mut *output, &json_event(event))?;
+        write_json_event(output, event)?;
         output.write_all(b"\n")?;
         return Ok(());
     }
@@ -744,20 +751,40 @@ fn write_prefix(output: &mut dyn Write, repo: &str, path: &Path, color: bool) ->
     }
 }
 
-fn json_event(event: &SearchEvent) -> Value {
-    match event {
-        SearchEvent::Match(found) => json!({
-            "type": if found.context { "context" } else { "match" },
-            "repo": found.repo,
-            "path": json_bytes(path_bytes(&found.path)),
-            "line": found.line,
-            "column": found.column,
-            "text": json_bytes(&found.text),
-            "submatches": found.submatches.iter().map(|found| json!({
-                "start": found.start,
-                "end": found.end,
-            })).collect::<Vec<_>>(),
-        }),
+/// Matches can number in the millions, so serialize them without building a
+/// `Value`. Fields are alphabetical, like those of the `json!` events.
+#[derive(Serialize)]
+struct JsonMatch<'a> {
+    column: Option<usize>,
+    line: u64,
+    path: JsonBytes<'a>,
+    repo: &'a str,
+    submatches: &'a [Submatch],
+    text: JsonBytes<'a>,
+    r#type: &'a str,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "lowercase")]
+enum JsonBytes<'a> {
+    Text(&'a str),
+    Bytes(String),
+}
+
+fn write_json_event(output: &mut dyn Write, event: &SearchEvent) -> serde_json::Result<()> {
+    let value = match event {
+        SearchEvent::Match(found) => {
+            let found = JsonMatch {
+                column: found.column,
+                line: found.line,
+                path: json_bytes(path_bytes(&found.path)),
+                repo: &found.repo,
+                submatches: &found.submatches,
+                text: json_bytes(&found.text),
+                r#type: if found.context { "context" } else { "match" },
+            };
+            return serde_json::to_writer(output, &found);
+        }
         SearchEvent::File { repo, path } => json!({
             "type": "file",
             "repo": repo,
@@ -775,15 +802,14 @@ fn json_event(event: &SearchEvent) -> Value {
             "path": path.as_ref().map(|path| json_bytes(path_bytes(path))),
             "message": message,
         }),
-    }
+    };
+    serde_json::to_writer(output, &value)
 }
 
-fn json_bytes(bytes: &[u8]) -> Value {
+fn json_bytes(bytes: &[u8]) -> JsonBytes<'_> {
     match std::str::from_utf8(bytes) {
-        Ok(text) => json!({"text": text}),
-        Err(_) => json!({
-            "bytes": base64::engine::general_purpose::STANDARD.encode(bytes)
-        }),
+        Ok(text) => JsonBytes::Text(text),
+        Err(_) => JsonBytes::Bytes(base64::engine::general_purpose::STANDARD.encode(bytes)),
     }
 }
 
