@@ -115,6 +115,13 @@ fn assert_branch_fetch_behavior(all_branches_on_clone: bool, default_branch: &st
         "main\n"
     );
 
+    // Git can create the local branch from its name alone and track the remote one.
+    git(&checkout, ["checkout", "feature/topic"]);
+    assert_eq!(
+        git_revision(&checkout, "feature/topic@{upstream}"),
+        feature_head
+    );
+
     // Fetching updates remote refs without moving a checked-out feature branch or its files.
     git(
         &checkout,

@@ -8,6 +8,8 @@ use crate::error::{Error, Result};
 use crate::model::RepoRecord;
 use crate::provider::canonicalize_remote;
 
+const ALL_BRANCHES_REFSPEC: &str = "+refs/heads/*:refs/remotes/origin/*";
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SyncAction {
     Cloned,
@@ -52,27 +54,7 @@ pub(crate) fn sync_repo(
         )));
     }
 
-    if fetch_all_branches {
-        // An explicit wildcard also fetches every branch in older single-branch clones.
-        git_success(
-            &repo.local_path,
-            [
-                "fetch",
-                "--quiet",
-                "--prune",
-                "origin",
-                "+refs/heads/*:refs/remotes/origin/*",
-            ],
-        )?;
-    } else if let Some(default_branch) = &repo.default_branch {
-        let refspec = format!("+refs/heads/{default_branch}:refs/remotes/origin/{default_branch}");
-        git_success(
-            &repo.local_path,
-            ["fetch", "--quiet", "--prune", "origin", &refspec],
-        )?;
-    } else {
-        git_success(&repo.local_path, ["fetch", "--quiet", "--prune", "origin"])?;
-    }
+    fetch_origin(repo, fetch_all_branches)?;
 
     let detected_default_branch = default_branch(repo)?;
     let dirty = !working_tree_is_clean(&repo.local_path)?;
@@ -142,6 +124,78 @@ pub(crate) fn sync_repo(
     } else {
         Err(command_error(&repo.local_path, &ancestor))
     }
+}
+
+fn fetch_origin(repo: &RepoRecord, fetch_all_branches: bool) -> Result<()> {
+    if fetch_all_branches {
+        // An explicit wildcard also fetches every branch in older single-branch clones.
+        git_success(
+            &repo.local_path,
+            [
+                "fetch",
+                "--quiet",
+                "--prune",
+                "origin",
+                ALL_BRANCHES_REFSPEC,
+            ],
+        )?;
+        widen_single_branch_refspec(&repo.local_path)?;
+    } else if let Some(default_branch) = &repo.default_branch {
+        let refspec = format!("+refs/heads/{default_branch}:refs/remotes/origin/{default_branch}");
+        git_success(
+            &repo.local_path,
+            ["fetch", "--quiet", "--prune", "origin", &refspec],
+        )?;
+    } else {
+        git_success(&repo.local_path, ["fetch", "--quiet", "--prune", "origin"])?;
+    }
+    Ok(())
+}
+
+/// Configures `origin` to track every branch in a clone made with
+/// `--single-branch`. Git consults the configured refspec, not the one passed to
+/// `fetch`, when it sets up upstreams for new local branches.
+///
+/// Refspecs that `--single-branch` would not have written are left alone.
+fn widen_single_branch_refspec(path: &Path) -> Result<()> {
+    let configured = git_optional_stdout(path, ["config", "--get-all", "remote.origin.fetch"])?;
+    let Some(configured) = configured else {
+        // `--single-branch` writes no refspec when the remote is empty.
+        return git_success(
+            path,
+            ["config", "remote.origin.fetch", ALL_BRANCHES_REFSPEC],
+        );
+    };
+    if configured
+        .lines()
+        .any(|refspec| refspec.trim_start_matches('+') == &ALL_BRANCHES_REFSPEC[1..])
+    {
+        return Ok(());
+    }
+    let Some(single_branch) = configured
+        .lines()
+        .find(|refspec| is_single_branch_refspec(refspec))
+    else {
+        return Ok(());
+    };
+    git_success(
+        path,
+        [
+            "config",
+            "--fixed-value",
+            "--replace-all",
+            "remote.origin.fetch",
+            ALL_BRANCHES_REFSPEC,
+            single_branch,
+        ],
+    )
+}
+
+fn is_single_branch_refspec(refspec: &str) -> bool {
+    refspec
+        .strip_prefix("+refs/heads/")
+        .and_then(|refspec| refspec.split_once(":refs/remotes/origin/"))
+        .is_some_and(|(source, destination)| source == destination && !source.contains('*'))
 }
 
 pub(crate) fn files_at_revision(path: &Path, revision: &str) -> Result<Vec<String>> {
@@ -345,6 +399,39 @@ mod tests {
 
     use super::*;
     use crate::model::RepoStatus;
+
+    #[test]
+    fn widens_only_single_branch_refspecs() {
+        const MAIN: &str = "+refs/heads/main:refs/remotes/origin/main";
+        const PULLS: &str = "+refs/pull/*/head:refs/remotes/origin/pr/*";
+        const RELEASES: &str = "+refs/heads/release/*:refs/remotes/origin/release/*";
+        const RENAMED: &str = "+refs/heads/main:refs/remotes/origin/trunk";
+
+        for (configured, expected) in [
+            (vec![], vec![ALL_BRANCHES_REFSPEC]),
+            (vec![MAIN], vec![ALL_BRANCHES_REFSPEC]),
+            (vec![PULLS, MAIN], vec![PULLS, ALL_BRANCHES_REFSPEC]),
+            (
+                vec![ALL_BRANCHES_REFSPEC, MAIN],
+                vec![ALL_BRANCHES_REFSPEC, MAIN],
+            ),
+            (vec![RELEASES], vec![RELEASES]),
+            (vec![RENAMED], vec![RENAMED]),
+        ] {
+            let temp = TempDir::new().unwrap();
+            run(temp.path(), ["init"]);
+            for refspec in configured {
+                run(
+                    temp.path(),
+                    ["config", "--add", "remote.origin.fetch", refspec],
+                );
+            }
+            widen_single_branch_refspec(temp.path()).unwrap();
+            let actual =
+                git_stdout(temp.path(), ["config", "--get-all", "remote.origin.fetch"]).unwrap();
+            assert_eq!(actual.lines().collect::<Vec<_>>(), expected);
+        }
+    }
 
     #[test]
     fn clones_fast_forwards_and_preserves_dirty_worktrees() {
